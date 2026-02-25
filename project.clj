@@ -5,4 +5,5 @@
             :url "https://www.eclipse.org/legal/epl-2.0/"}
   :dependencies [[org.clojure/clojure "1.12.4"]
                  [io.zalky/cues "0.2.1"]
-                 [net.openhft/affinity "2026.2"]])
+                 [net.openhft/affinity "2026.2"]
+                 [net.viktorc/pp4j "3.0.2"]])
