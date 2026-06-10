@@ -1,9 +1,69 @@
 (ns horde.core
-  (:require [clj-commons.durable-queue :as dq]
-            [clojure.core.async :as a])
+  (:require [qbits.tape [queue :as tq] [async :as qasync]]
+            [cues.queue :as cues]
+            [clojure.core.async :as a]
+            [taoensso.nippy :as nippy])
   (:import [net.openhft.affinity Affinity AffinityStrategies AffinityStrategy
             AffinityThreadFactory AffinityLock]
-           [java.util.concurrent ExecutorService Executors]))
+           [java.util.concurrent ExecutorService Executors]
+           [net.viktorc.pp4j.api
+            JavaProcessConfig
+            JavaProcessExecutorService]
+           [com.github.arunsoman.ipc.mappedbus MappedBusReader MappedBusWriter
+            MappedBusMessage
+            MemoryMappedFile]))
+
+(set! *warn-on-reflection* true)
+;;String fileName, long fileSize, int recordSize
+(defn ->mem-reader ^MappedBusReader [^String path & {:keys [file-size record-size]
+                                                     :or {file-size 100000
+                                                          record-size 32}}]
+  (MappedBusReader. path (long file-size) (long record-size)))
+
+(defn ->mem-writer ^MappedBusWriter  [^String path & {:keys [file-size record-size]
+                                                      :or {file-size 100000
+                                                           record-size 32}}]
+  (MappedBusWriter. path (long file-size) (long record-size) true))
+
+;;a little wrapper for variable sized byte arrays that lets us wrap
+;;messages.  We'll encode it a length + bytearray.
+;;so when we read, we know th first value is an int length,
+;;which is the size of the byte array to read.
+
+;;we could have a combination mmap file and kv store.
+;;if the messages are small enough, the just go into the mmap file.
+;;unclear how big or small our messages are.  Most of the file-based stuff
+;;is fixated on static record sizes.  This makes it easy to allocate
+;;a new record.
+;;Could we allocate large chunks?  Instead of split records,
+;;offset them?  Probably not with concurrency issues.
+
+(deftype msg [^long len ^bytes xs ^:unsynchronized-mutable obj]
+  MappedBusMessage
+  (^void write  [this ^MemoryMappedFile mem ^long pos]
+    (.putLong mem pos len) ;;first 8 bytes are length.
+    ;;rest are read from bytearray.
+    (.setBytes mem (unchecked-add pos 8) xs 0 len))
+  (^void read  [this ^MemoryMappedFile mem ^long pos]
+    (let [size (.getLong mem pos) ;;first 8 bytes are length.
+          tgt  (byte-array size)
+          bs (.getBytes mem (unchecked-add pos 8) xs 0 size)]     ;;rest are read from bytearray
+      (set! obj (nippy/thaw bs))))
+  (type [this] (int 0)))
+
+(defn send! ^MappedBusWriter [^MappedBusWriter in msg]
+  (let [^bytes bs (nippy/freeze msg)]
+    (doto in (.write bs 0 (alength bs)))))
+
+(defn recieve! [^MappedBusReader in msg]
+  (when-let [nxt (.next in) ])
+  (let [^bytes bs (.readBuffer msg)]
+    (doto in (.write bs 0 (alength bs)))))
+
+;;note: we'll use mappedbus for now, which is forward compatible
+;;through java 21 or something.  It relies on unsafe, which is deprecated
+;;then eliminated later, so we'll need to either migrate or have a backup
+;;option to dynamically emit our own classes to use handle etc for java9+.
 
 ;;"[Lnet.openhft.affinity.AffinityStrategy;"
 
@@ -59,10 +119,116 @@
 ;;we assume we're running on the same classpath as the parent process.
 ;;so just scrape the classpath args from parent and inject.
 
+;;by default - inherit the classpath and home directory of the current
+;;             jvm process, this allows the mirage of "in-process" comms.
+;;             and allows things like shared libs/aot compiled stuff
+;;             to work out of the box, so we get consistency ala hazelcast rcp.
+
+;;alternately - allow caller to config java cmd to include addtl stuff.
+;;caller can specify jvm opts for workers OOB, otherwise we'll inherit our host's.
+
 ;;ex: spawn a horde of 12 processes, where each process has 8 core-affinity
 ;;worker threads
+
 ;;(->horde 12 8 {:java-cmd "java" :jvm-opts ["-Xmx2g" "-Xmx2g"]})
 ;;-Daffinity.reserved=2
+
+;;should translate to,
+
+;;  xms/xmx 2g, stack size not as relevant...
+
+;;JavaProcessConfig jvmConfig = new SimpleJavaProcessConfig(JVMType.CLIENT, 2, 2, 256);
+
+;;  supplied Runnable/serializable onstart onstop methods for cleanup for each jvm process.
+;;  spawn an executor service of 12 processes.
+
+;;JavaProcessExecutorService jvmPool = new JavaProcessPoolExecutor(new JavaProcessManagerFactory<>(jvmConfig, onstart, onstop), 12, 12, 12);
+
+;;we might have onstart be something like (partial init-horde horde-in horde-out), where init-horde
+;;is responsible for
+;; - requiring the current ns, changing to that,
+;; - requiring the horde worker ns
+;; - initializing the horder-worker with 8-core affinity worker threads
+;; - listening to horde-in and writing to horde-out [maybe not necessary?]
+
+;;if we can enumerate the processes, we can run stuff on them directly too (akin to doing ftask all in
+;;hazelcast).
+
+
+;;Might be WAY simpler to do something like construct our own process pool, bypassing ppjp.
+;;Each process pool starts with process builder, and leverages aforementioned command infra for
+;;starting jvm process.  It hooks up to the horde work queue and waits to process stuff.
+;;ppjp using text-based base64 encoding to serialize commands, and doesn't allow you to have
+;;control over the mapping of threadpool->process pool.  Each thread projects its callable to
+;;a txt command that's read over stdin for the process, which then pushes work over stdout.
+;;So there's a text serialization penalty here I don't like.  We also don't really need the
+;;executor service as is....or more importantly, we'd "like" to have an abstract threadpool
+;;that exposes execution for all the threads, except threads are mapped to the affine threadpool
+;;per process.
+
+;;So loosely,
+;;  p1 [t1 t2 t3]
+;;  p2 [t4 t5 t6]
+;;  p3 [t7 t8 t9]
+;;  p4 [t10 t11 t12]
+
+;;en toto, on the calling process, we have a global threadpool for [t1 ... tt12],
+;;where submitting a task to a thread means resolving which process the thread belongs to,
+;;then pushing work to that process to that thread, then coming out.
+
+;;we "could" create separate queues for each process.  Right now hazelcast is like this: each process
+;;has its own message queue for work, with a pool of workers.  We send individual messages out and the hc
+;;load balances between the message queues.
+
+;;We can do the same with our cq model.  Just model each process with its own queue.
+;;for seamless distributed work though (h scaling), we'd like to just share the cq and let
+;;workers grab from it....what about contention?
+;;do we buffer results and flush? Should be much faster for io bound work on the cq side.
+;;there shouldn't be much contention for enqueuing since it's appending, really it's the
+;;tailer that will be contending.
+
+;;maybe we have independent message queues 1:process, but a shared results queue 1:horde.
+
+;;then we expose an input channel that submits work to the message queues in a round robin
+;;fashion (or whatever load balancing).
+
+;;This seems substantially simpler.  We can control backpressure with core.async.
+;;so we push work onto the horde in, which round-robins 
+
+
+;; Transport
+;; =========
+
+;;need to figure out the transport layer.
+;;when work comes in, we wrap it and push to the work queue.
+;;something is pulling work off the work queue and finding
+;;an open worker.  alternately, workers are pulling from the work
+;;queue and invoking on worker.
+
+;;we'll use a chroniclequeue wrapped by the tape lib for IPC.
+;;there will be 2 transport layers: pushing working and pulling results.
+;;thus we need 2 queues per horde.
+;;  we default to temporary files normally, otherwise we can allow users
+;;  to specify paths.  For now we'll have a work queue and a results queue
+;;  living in ~/.horde/random-name-work
+;;            ~/.horde/random-name-results
+
+;;  each horde has its own transport layer
+;;  each horde's transport layers will, by default, have a minimal
+;;  roll over time, with a delete listener release action.  We don't care
+;;  about data retention and replaying stuff, we're just abusing it as
+;;  a low latency work queue.
+;;  we can maybe mess with chunk size, but leave it alone for now.
+;;  we want to delete the ephemeral queue folders once we're done.
+;;     unless there is a user-specified retention facility for debugging,
+;;     in which case we just don't apply the delete action.
+
+;;  qbits.tape.async provides utilities for wrapping appenders and tailers
+;;  in channels, so we get convenient access that way. So our horde can
+;;  be abstracted using core.async fundementals.
+
+
+
 
 #_
 (defn horde-init [cpu0 workers work results error]
@@ -81,14 +247,6 @@
                                   _   (cues/write resulter res)]
                               (recur))))))))
     svc))
-
-;;need to figure out the transport layer.
-;;when work comes in, we wrap it and push to the work queue.
-;;something is pulling work off the work queue and finding
-;;an open worker.  alternately, workers are pulling from the work
-;;queue and invoking on worker.
-
-;;we could just have a global default queue location.
 
 (defn push-work [q item] (dq/put! q :work item))
 (defn get-work  [q]      (dq/take! q :work 10 :timed-out))
