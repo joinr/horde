@@ -6,9 +6,6 @@
   (:import [net.openhft.affinity Affinity AffinityStrategies AffinityStrategy
             AffinityThreadFactory AffinityLock]
            [java.util.concurrent ExecutorService Executors]
-           [net.viktorc.pp4j.api
-            JavaProcessConfig
-            JavaProcessExecutorService]
            [com.github.arunsoman.ipc.mappedbus MappedBusReader MappedBusWriter
             MappedBusMessage
             MemoryMappedFile]))
@@ -65,29 +62,6 @@
 ;;then eliminated later, so we'll need to either migrate or have a backup
 ;;option to dynamically emit our own classes to use handle etc for java9+.
 
-;;"[Lnet.openhft.affinity.AffinityStrategy;"
-
-(defmacro typed-array [type xs]
-  `(let [xs# ~xs
-         res# (make-array ~type (count xs#))]
-     (dotimes [i# (count xs#)]
-       (aset res# i# (nth xs# i#)))
-    res#))
-
-(defn strats ^net.openhft.affinity.AffinityStrategy/1
-  [& xs]
-  (typed-array net.openhft.affinity.AffinityStrategy (vec xs)))
-
-;;[Lnet.openhft.affinity.AffinityStrategy;
-
-(defn affinity-based-thread-pool
-  ^ExecutorService [^long total-threads ^String pool-name]
-  (Executors/newFixedThreadPool total-threads
-         (AffinityThreadFactory.
-          pool-name
-          (strats AffinityStrategies/SAME_CORE
-                  AffinityStrategies/DIFFERENT_SOCKET
-                  AffinityStrategies/ANY))))
 
 ;;ultimately, we want to have an api that can spawn a process-based executor service,
 ;;then within each ES, we spawn a worker threadpool of affine threads that are pinned to
@@ -155,27 +129,6 @@
 ;;hazelcast).
 
 
-;;Might be WAY simpler to do something like construct our own process pool, bypassing ppjp.
-;;Each process pool starts with process builder, and leverages aforementioned command infra for
-;;starting jvm process.  It hooks up to the horde work queue and waits to process stuff.
-;;ppjp using text-based base64 encoding to serialize commands, and doesn't allow you to have
-;;control over the mapping of threadpool->process pool.  Each thread projects its callable to
-;;a txt command that's read over stdin for the process, which then pushes work over stdout.
-;;So there's a text serialization penalty here I don't like.  We also don't really need the
-;;executor service as is....or more importantly, we'd "like" to have an abstract threadpool
-;;that exposes execution for all the threads, except threads are mapped to the affine threadpool
-;;per process.
-
-;;So loosely,
-;;  p1 [t1 t2 t3]
-;;  p2 [t4 t5 t6]
-;;  p3 [t7 t8 t9]
-;;  p4 [t10 t11 t12]
-
-;;en toto, on the calling process, we have a global threadpool for [t1 ... tt12],
-;;where submitting a task to a thread means resolving which process the thread belongs to,
-;;then pushing work to that process to that thread, then coming out.
-
 ;;we "could" create separate queues for each process.  Right now hazelcast is like this: each process
 ;;has its own message queue for work, with a pool of workers.  We send individual messages out and the hc
 ;;load balances between the message queues.
@@ -226,8 +179,6 @@
 ;;  qbits.tape.async provides utilities for wrapping appenders and tailers
 ;;  in channels, so we get convenient access that way. So our horde can
 ;;  be abstracted using core.async fundementals.
-
-
 
 
 #_
@@ -347,74 +298,3 @@
                     (recur)
                     (do (Thread/sleep 10) ;;poll for 10ms.
                         (recur))))))))
-
-
-
-;;-any load balancing?
-;;-options to specify which workers get the work?
-
-#_
-(def es (affinity-based-thread-pool 4 "mypool"))
-
-#_
-(def al (AffinityLock/acquireCore))
-;; ExecutorService es = Executors.newFixedThreadPool(4,
-;;                                                   new AffinityThreadFactory("worker",
-;;                                                                             AffinityStrategies.SAME_CORE,
-;;                                                                             AffinityStrategies.DIFFERENT_SOCKET,
-;;                                                                             AffinityStrategies.ANY));
-;; es.submit(() -> {
-;;                  // your task here
-;;                  });
-;; System.out.println("\nThe assignment of CPUs is\n" + AffinityLock.dumpLocks());
-
-
-;; The library is really design to bind threads to their own isolated core
-;; rather than bind multiple threads to the same pool of cores. You can do this
-;; however by using AffinitySupport.
-
-;; You could do
-
-;; AffinityLock lock = AffinitySupport.acquireLock(false); // false if you don't want the thread creating this to be bound.
-
-;; // in each thread you want to add to this
-;; Affinity.setAffinity(lock.cpuId()); 
-
-;; This will bind all the threads which call this to the same CPU. Binding
-;; multiple threads to a core (both cpus on a hyperthreading pair) is a little
-;; tricky but it could be done.
-
-;; Note: you can do anything you want with this pattern.
-
-;; BitSet affinity = new BitSet(Runtime.getRuntime().availableProcessors());
-
-;; // set as many cpus as you want
-;; affinity.set(cpu);
-
-;; // run in each thread you want to add to a pool of cpus.
-;; Affinity.setAffinity(affinity);
-
-;; This way you can for example add all the threads of an ExecutorService to say 2 cores.
-
-;; -- Peter.
-
-
-
-;;JavaProcessConfig jvmConfig = new SimpleJavaProcessConfig(JVMType.CLIENT, 2, 8, 256);
-;;JavaProcessExecutorService jvmPool = new JavaProcessPoolExecutor(new JavaProcessManagerFactory<>(jvmConfig), 10, 20, 2);
-
-;; JavaProcessConfig jvmConfig = new SimpleJavaProcessConfig(JVMType.CLIENT, 2, 8, 256);
-;; JavaProcessExecutorService jvmPool = new JavaProcessPoolExecutor(new JavaProcessManagerFactory<>(jvmConfig), 10, 20, 2);
-
-
-
-;; public class GetCpuExampleMain {
-;;                                 public static void main(String... ignored) {
-;;                                                                             int ap = Runtime.getRuntime().availableProcessors();
-;;                                                                             System.out.println(ap + "  " + AffinitySupport.getCpu() + "  " + AffinitySupport.getAffinity());
-;;                                                                             for (int i = 0; i < ap; i++) {
-;;                                                                                      AffinitySupport.setAffinity(1 << i);
-;;                                                                                      System.out.println(ap + "  " + AffinitySupport.getCpu() + "  " + AffinitySupport.getAffinity());
-;;                                                                                      }
-;;                                                                             }
-;;                                 }
