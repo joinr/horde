@@ -21,16 +21,38 @@
   (typed-array net.openhft.affinity.AffinityStrategy (vec xs)))
 
 ;;[Lnet.openhft.affinity.AffinityStrategy;
-
+;;need to test this to see if affinity matters in practice.
+;;might be able to get away with not dealing with this.  On windows it's harder
+;;(currently) to mess with affinity (due to bullshit powershell stuff), but we
+;;can pretty easily use taskset when launching the java process to setup our stuff on linux.
+;;We should allow this to be driven by envarg as well.
 (defn affinity-based-thread-pool
-  ^ExecutorService [^long total-threads ^String pool-name]
-  (Executors/newFixedThreadPool total-threads
-                                (AffinityThreadFactory.
-                                 pool-name
-                                 (strats AffinityStrategies/SAME_CORE
-                                         AffinityStrategies/DIFFERENT_SOCKET
-                                         AffinityStrategies/ANY))))
-
+  "Attempts to create a bounded threadpool where each thread is pinned to a single core.
+   If caller is confident of the underlying hardware, you can specify the size of the pool,
+   which should be 1 thread : 1 core.  E.g., on a 96-core system, we might specify 96."
+  (^ExecutorService [^long total-threads ^String pool-name]
+   (Executors/newFixedThreadPool total-threads
+                                 (AffinityThreadFactory.
+                                  pool-name
+                                  (strats AffinityStrategies/SAME_SOCKET
+                                          AffinityStrategies/DIFFERENT_CORE
+                                          AffinityStrategies/ANY))))
+  (^ExecutorService [] (affinity-based-thread-pool
+                        (.availableProcessors (Runtime/getRuntime))
+                        (str (gensym "pool")))))
+#_
+(defn guess-physical-cores
+  "Hueristic used to account for likely prevalent
+   hyperthreading influencing the supposed available
+   processor count.  For some runs, we would like to
+   stick close to the logical core count.  A useful
+   heuristic is to just divide by 2.
+   It's more ideal to just set the core count yourself."
+  []
+  (let [n (.availableProcessors (Runtime/getRuntime))]
+    (case n
+      1 1
+      (quot n 2))))
 
 ;;-any load balancing?
 ;;-options to specify which workers get the work?

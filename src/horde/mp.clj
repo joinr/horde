@@ -41,7 +41,6 @@
       (prn  (nippy/thaw-from-in! data-in)))))
 
 
-
 ;;all this guy does is listen for expressions to eval.
 ;;callables.  have to be serialized through nippy though,
 ;;and accessible from the classpath.
@@ -66,12 +65,11 @@
 
 (defn worker [& {:keys [java-cmd jvm-opts init] :or
                  {init the-script
+                  jvm-opts ["-cp" (get-cp)]
                   java-cmd "java"}}]
-  (let [args (concat [java-cmd "-cp" (get-cp)] jvm-opts
+  (let [args (concat [java-cmd] jvm-opts
                      ["clojure.main" "-e"  (str init)])
         res (apply process {} args)
-            #_(process {} java-cmd "-cp" (get-cp)  "clojure.main"
-                       "-e"  (str init))
         data-in  (DataInputStream.  (:out res))
         data-out (DataOutputStream.  (:in res))]
     (assoc res :data-in data-in :data-out data-out)))
@@ -145,7 +143,7 @@
       (when (== (count xs) 2)
         (apply symbol xs)))))
 
-(defn service [on-input & {:keys [in-chan out-chan]}]
+(defn service [on-input & {:keys [in-chan out-chan jvm-opts java-cmd]}]
   (let [>in  (or in-chan  (a/chan 1000))
         <out (or out-chan (a/chan 1000))
         on-input (if (fn? on-input) ;;coerce functions into resolvable symbols.
