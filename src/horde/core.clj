@@ -35,6 +35,61 @@
 ;;       Then we have a separate process just pulling from data-outs from
 ;;       all the processes and merging into a single result chan.
 
+;;if we keep everything in memory, each service has an in and out channel.
+;;so we can get work from out.
+
+;;we can merge a horde's output channels into one public facing one.
+
+
+;;something like this, where we have n threads 1:1 with
+;;horde services, pulling work from merged input and processing
+;;results, then pulling result from output and pushing to
+;;merged out.
+
+#_
+(defn producer->consumer!! [n out f jobs]
+  (let [;jobs    (async/chan 10)
+        done?   (atom 0)
+        res     (async/chan n)
+        workers (dotimes [i n]
+                  (async/thread
+                    (loop []
+                      (if-let [nxt (async/<!! jobs)]
+                        (let [res (f nxt)
+                              _   (async/>!! out res)]
+                          (recur))
+                        (let [ndone (swap! done? inc)]
+                          (when (= ndone n)
+                            (do (async/close! out)
+                                (async/>!! res true))))))))]
+    res))
+
+;;number of processes n.
+;;naive load-balancing.....
+;;submitting work to horde services is done via ins.
+;;have a thread that pulls from horde-in and tries to push work
+;;to the next available in within ins.
+;;register work in flight?
+;;we can register a thread per service, and have it looping, trying
+;;to pull work and push results relative to a service.
+;;but then we get contention.
+(defn ->horde [n expr]
+  (let [svcs (->> (range n)
+                  (pmap (fn [idx] (mp/service expr)))
+                  vec)
+        ins  (-> svcs (mapv :in-chan))
+        outs (-> svcs (mapv :out-chan))]
+    ;;we want one input that gets farmed out to different services
+    ;;we can load-balance naively with round robin, or query process for
+    ;;cpu utilization, dunno.
+    ;;and one output that merges ins.
+    {:services svcs :ins ins :outs outs}))
+
+;;fmap akin to hazeldemo's.
+;;we want to be able to map a function over input(s).
+;;So, given a horde, which is basically a bunch of services coordinating over in,
+;;we send them work and get results, they apply f to the work and pack results.
+
 ;;  Alternately, use a durable queue to create work.
 ;;      Each process has its own input queue it reads from.
 ;;      we enqueue work (in a round robin fashion) to each queue.
@@ -89,10 +144,3 @@
                     (recur)
                     (do (Thread/sleep 10) ;;poll for 10ms.
                         (recur))))))))
-
-(defn basic-worker [x] )
-
-;;fmap akin to hazeldemo's.
-;;we want to be able to map a function over input(s).
-;;So, given a horde, which is basically a bunch of services coordinating over in,
-;;we send them work and get results, they apply f to the work and pack results.
