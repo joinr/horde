@@ -4,17 +4,20 @@
 (ns horde.affinity
   (:import [net.openhft.affinity Affinity AffinityStrategies AffinityStrategy
             AffinityThreadFactory AffinityLock]
-           [java.util.concurrent ExecutorService Executors]))
+           [java.util.concurrent ExecutorService Executors]
+           [java.util BitSet]))
 (set! *warn-on-reflection* true)
 
 ;;"[Lnet.openhft.affinity.AffinityStrategy;"
 
 (defmacro typed-array [type xs]
-  `(let [xs# ~xs
-         res# (make-array ~type (count xs#))]
-     (dotimes [i# (count xs#)]
-       (aset res# i# (nth xs# i#)))
-     res#))
+  (let [res  (with-meta (gensym "res")
+               {:tag 'net.openhft.affinity.AffinityStrategy/1})]
+    `(let [xs# ~xs
+           ~res (make-array ~type (count xs#))]
+       (dotimes [i# (count xs#)]
+         (aset ~res i# ^{:tag ~type} (nth xs# i#) ))
+       ~res)))
 
 (defn strats ^net.openhft.affinity.AffinityStrategy/1
   [& xs]
@@ -40,6 +43,64 @@
   (^ExecutorService [] (affinity-based-thread-pool
                         (.availableProcessors (Runtime/getRuntime))
                         (str (gensym "pool")))))
+
+
+;;this is a pretty janky way to do it, but nobody cares.
+(defn ->bit-set ^BitSet [^long n] (java.util.BitSet. n))
+(defn bit-string [^java.util.BitSet b]
+  (->> (range (.size b))
+       (map (fn [^long idx] (if (.get b idx) 1 0)))
+       (reduce (fn [l r] (str r l)) "")))
+
+(defrecord BitString [^long n ^BitSet bits])
+
+(defn ->bit-string ^BitString [^long n]
+  (->BitString n (->bit-set n)))
+
+(defn bit-string->bits [{:keys [n ^BitSet bits]}]
+  (->> (range n)
+       (map (fn [^long idx] (if (.get bits idx) 1 0)))
+       (reduce (fn [l r] (str r l)) "")))
+
+(defn hexify [^String nibble]
+  (Integer/toHexString (Integer/parseInt nibble  2)))
+
+(defn bits->hex [^String bits]
+  (let [n (count bits)]
+   (->> (range 0 n 4)
+        (map (fn [l] (hexify (subs bits l (+ l 4)))))
+        (apply str))))
+
+(defn hex->bits [^String hex]
+  (->> hex
+       (map (fn [c]
+              (let [stem (-> (Integer/parseInt (str c) 16)
+                             (Integer/toBinaryString))]
+                (clojure.string/replace (format "%4s" stem) " " "0"))))
+       (apply str)))
+
+(defn bit-parts [k n]
+  (let [init (->bit-string n)
+        ^BitSet
+        bs   (:bits init)]
+    (->> (range n)
+         (partition k)
+         (map (fn [xs]
+                (let [res (.clone bs)
+                      _ (.set res (int (first xs)) (int (inc (last xs))))]
+                  (BitString.  n res )))))))
+
+#_
+(->> (bit-parts 3 96)
+     (map bit-string->bits)
+     (map (fn [x] (let [h (bits->hex x)] [x (hex->bits h) h]))))
+
+(defn compute-masks [peer-cores total-cores]
+  (assert (zero? (rem total-cores peer-cores)))
+  (->> (bit-parts peer-cores total-cores)
+       (map (comp bits->hex bit-string->bits))))
+
+
 #_
 (defn guess-physical-cores
   "Hueristic used to account for likely prevalent
