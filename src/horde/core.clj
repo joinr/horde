@@ -12,11 +12,11 @@
 
 (set! *warn-on-reflection* true)
 
-;;can we write something like [l r] that converts
-;;into set-bits l->r in hex?
-;;we know that the hex bound = processor count,
-;;so maximum span would be [1 count], I think not 0 based.
-
+;;if we want to control the topology of our hordes and
+;;specify cpu's per process using affinity, we can
+;;leverage the system property "affinity.reserved"
+;;so we can have the process init that prior to invoking
+;;the affinity lib, or pull it in on the CLI with -D .
 
 ;;so we can build a horde now.
 ;;we have the primitive building blocks.

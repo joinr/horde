@@ -86,7 +86,7 @@
     (->> (range n)
          (partition k)
          (map (fn [xs]
-                (let [res (.clone bs)
+                (let [^BitSet res (.clone bs)
                       _ (.set res (int (first xs)) (int (inc (last xs))))]
                   (BitString.  n res )))))))
 
